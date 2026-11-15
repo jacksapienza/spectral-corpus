@@ -1,0 +1,26 @@
+# ambiente
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+
+# configurazione locale (path della macchina)
+local_config.py
+
+# dati generati / pesanti (vedi data/schema/)
+corpus_inventory.csv
+corpus_analysis.csv
+corpus_harmonic_analysis.csv
+corpus_summary.txt
+physical_modes.csv
+midi_corpus.csv
+midi_corpus_analyzed.csv
+results/
+
+# audio
+*.wav
+*.aif
+*.aiff
+*.flac
+*.ogg
+*.mp3

@@ -1,0 +1,11 @@
+numpy
+pandas
+scipy
+soundfile
+tqdm
+essentia
+python-osc
+mido
+librosa
+# esterno (non pip): rubberband CLI, per /set_transform pitch_shift
+#   macOS: brew install rubberband

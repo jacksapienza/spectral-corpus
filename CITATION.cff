@@ -1,0 +1,13 @@
+cff-version: 1.2.0
+message: "Se usi questo software, per favore citalo così."
+title: "Spectral Corpus"
+type: software
+authors:
+  - given-names: Giacomo
+    family-names: Sapienza
+version: 0.1.0
+date-released: 2026-11-15
+abstract: >-
+  Strumenti per inventariare, analizzare e interrogare via OSC un corpus
+  personale di sample audio (descrittori spettrali, analisi armonica con
+  Essentia, modi di modelli fisici), usati in composizione elettronica con Max/MSP.
