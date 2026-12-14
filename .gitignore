@@ -16,6 +16,8 @@ physical_modes.csv
 midi_corpus.csv
 midi_corpus_analyzed.csv
 results/
+panns/
+*_backup_*.csv
 
 # audio
 *.wav
@@ -24,3 +26,4 @@ results/
 *.flac
 *.ogg
 *.mp3
+Claude outputs/

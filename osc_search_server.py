@@ -795,13 +795,22 @@ def essentia_absolute_distance(
 
 
 def search_notes_essentia(
-    midicents
+    midicents,
+    candidate_paths=None,
+    top_n=TOP_N
 ):
 
     results = []
 
+    # candidate_paths: limita la ricerca (es. filtro per etichetta PANNs)
+    rows = (
+        HDF
+        if candidate_paths is None
+        else HDF[HDF["path"].isin(candidate_paths)]
+    )
 
-    for _, row in HDF.iterrows():
+
+    for _, row in rows.iterrows():
 
         result = (
             essentia_absolute_distance(
@@ -862,7 +871,7 @@ def search_notes_essentia(
     )
 
 
-    return results[:TOP_N]
+    return results[:top_n]
 
 
 # ============================================================
@@ -2395,6 +2404,402 @@ def handle_search_physical_chords(
 
 
 # ============================================================
+# PANNS + RICERCA UNIFICATA /search
+# ============================================================
+#
+#   /search essentia mc1 mc2 ...            note (midicents), come /search_notes_essentia
+#   /search panns <path>                    sample più simili a un file audio
+#   /search tag <etichetta>                 sample con la probabilità più alta per l'etichetta
+#   /search hybrid <path> mc1 mc2 ...       candidati Essentia riordinati per somiglianza PANNs
+#
+# A essentia, panns e hybrid si può aggiungere in fondo:  tag <etichetta>
+# per limitare la ricerca ai sample di quell'etichetta. Le etichette con
+# spazi si possono scrivere con _ (Drum_machine) o così come sono.
+#
+# Risposte a Max: le stesse delle altre ricerche
+# (/results_start, /result rank path confidence, /results_done, /status).
+# essentia e hybrid: file renderizzati in results/current_essentia/ (con /set_transform).
+# panns e tag: path originali, preview (symlink) in results/current_panns/.
+
+PANNS_DIR = (
+    PROJECT_ROOT
+    / "panns"
+)
+
+PANNS_PREVIEW_DIR = (
+    RESULTS_ROOT
+    / "current_panns"
+)
+
+# Quanti sample tiene un filtro per etichetta (i più probabili)
+TAG_POOL = 2000
+
+# Modalità hybrid: candidati Essentia da riordinare e peso della somiglianza PANNs
+HYBRID_POOL = 200
+HYBRID_PANNS_WEIGHT = 0.5
+
+
+print()
+print("Loading PANNs database...")
+
+try:
+    from panns_store import PannsStore
+
+    PANNS = PannsStore(
+        PANNS_DIR
+    )
+
+    print(
+        f"Loaded {len(PANNS)} PANNs embeddings."
+    )
+
+except Exception as e:
+    PANNS = None
+    print(
+        "PANNs non disponibile:",
+        e
+    )
+
+
+# Modello per i file esterni (es. current_essentia/01.wav, registrazioni dal vivo).
+# Gira in un processo separato (panns_worker.py): PyTorch usato dentro il
+# server si bloccava. Se il worker non risponde entro PANNS_TIMEOUT secondi
+# viene riavviato e la ricerca finisce con /status error.
+PANNS_PRELOAD_MODEL = True
+PANNS_TIMEOUT = 60
+PANNS_WORKER_DEVICE = "auto"   # auto | mps | cpu
+
+import json
+import os
+import queue
+import sys
+import threading
+
+
+class PannsWorker:
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.proc = None
+        self.replies = None
+
+    def start(self):
+        self.replies = queue.Queue()
+        self.proc = subprocess.Popen(
+            [sys.executable, "-u", str(PROJECT_ROOT / "panns_worker.py"), PANNS_WORKER_DEVICE],
+            cwd=str(PROJECT_ROOT),
+            env=dict(os.environ, MPLBACKEND="Agg"),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+        threading.Thread(
+            target=self._read,
+            args=(self.proc, self.replies),
+            daemon=True
+        ).start()
+
+        print("Loading PANNs model (worker)...")
+        msg = self._wait(PANNS_TIMEOUT * 2)
+
+        if msg is None or not msg.get("ready"):
+            print("PANNs worker non pronto:", msg)
+            self.stop()
+            return False
+
+        print(f"PANNs worker ready ({msg.get('device')}).")
+        return True
+
+    @staticmethod
+    def _read(proc, replies):
+        for line in proc.stdout:
+            if line.startswith("@@"):
+                replies.put(json.loads(line[2:]))
+            else:
+                print("[panns worker]", line.rstrip())
+        replies.put(None)
+
+    def _wait(self, timeout):
+        try:
+            return self.replies.get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+    def stop(self):
+        if self.proc is not None:
+            try:
+                self.proc.kill()
+            except Exception:
+                pass
+        self.proc = None
+
+    def embedding(self, path):
+        with self.lock:
+            if self.proc is None or self.proc.poll() is not None:
+                if not self.start():
+                    raise RuntimeError("PANNs worker non disponibile")
+
+            self.proc.stdin.write(json.dumps({"path": path}) + "\n")
+            self.proc.stdin.flush()
+
+            msg = self._wait(PANNS_TIMEOUT)
+
+            if msg is None:
+                print("PANNs worker non risponde: lo riavvio.")
+                self.stop()
+                raise TimeoutError(
+                    f"PANNs: nessuna risposta in {PANNS_TIMEOUT} s per {path}"
+                )
+
+            if "error" in msg:
+                raise RuntimeError(msg["error"])
+
+            return np.asarray(msg["emb"], dtype=np.float32)
+
+
+PANNS_WORKER = PannsWorker()
+
+
+def external_embedding(path):
+    return PANNS_WORKER.embedding(path)
+
+
+def max_path_to_posix(path):
+    # Max manda i path nel suo formato: "macintoshHD:/Users/..." per il disco
+    # di avvio, "JACK:/samples_external/..." per gli altri volumi.
+    # Qui diventano "/Users/..." e "/Volumes/JACK/samples_external/...".
+    path = str(path)
+    m = re.match(r"^([^/:]+):(/.*)$", path)
+    if not m:
+        return path
+    volume, rest = m.groups()
+    if Path(rest).exists():
+        return rest
+    return f"/Volumes/{volume}{rest}"
+
+
+def panns_query_embedding(path):
+    # File già analizzato: embedding dal database
+    emb = PANNS.embedding(path)
+
+    if emb is not None:
+        return emb
+
+    # File esterno: calcolato dal thread del modello
+    return external_embedding(path)
+
+
+def save_panns_preview(results):
+    PANNS_PREVIEW_DIR.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    for path in PANNS_PREVIEW_DIR.iterdir():
+        if path.is_file() or path.is_symlink():
+            try:
+                path.unlink()
+            except Exception as e:
+                print("Could not remove:", path, e)
+
+    for rank, result in enumerate(results, start=1):
+        source_path = Path(result["path"])
+
+        if not source_path.exists():
+            print("Missing source:", source_path)
+            continue
+
+        try:
+            (
+                PANNS_PREVIEW_DIR
+                / f"{rank:02d}{source_path.suffix}"
+            ).symlink_to(source_path)
+        except Exception as e:
+            print("Could not create symlink:", source_path, e)
+
+
+if PANNS is not None and PANNS_PRELOAD_MODEL:
+    PANNS_WORKER.start()
+
+
+def print_results(results):
+    print()
+    for rank, r in enumerate(results, start=1):
+        print(f"  {rank:02d}  {r['confidence']:.3f}  {Path(r['path']).name}")
+
+
+def parse_search_args(args):
+    """modalità, argomenti, etichetta (o None)."""
+    words = [str(a) for a in args]
+    mode = words[0].lower()
+    rest = list(args[1:])
+    tag = None
+
+    lowered = [str(a).lower() for a in rest]
+    if "tag" in lowered and mode != "tag":
+        i = lowered.index("tag")
+        tag = " ".join(str(a) for a in rest[i + 1:])
+        rest = rest[:i]
+
+    return mode, rest, tag
+
+
+def handle_search(
+    address,
+    *args
+):
+    if not args:
+        print("Uso: /search essentia|panns|tag|hybrid ...")
+        return
+
+    mode, rest, tag = parse_search_args(args)
+
+    print()
+    print("====================================")
+    print(f"SEARCH: {mode}" + (f"  (tag: {tag})" if tag else ""))
+    print("====================================")
+    print("Received:", list(args))
+
+    if mode in ("panns", "tag", "hybrid") or tag:
+        if PANNS is None:
+            print("PANNs non disponibile: lancia analyze_panns.py")
+            max_client.send_message("/status", "no_panns")
+            max_client.send_message("/status", "ready")
+            return
+
+    max_client.send_message("/status", "searching")
+
+    try:
+        # -------------------------------------------------
+        # filtro per etichetta
+        # -------------------------------------------------
+        candidate_paths = None
+
+        if tag:
+            pool = PANNS.by_label(tag, top_n=TAG_POOL)
+
+            if pool is None:
+                print("Etichetta sconosciuta:", tag)
+                max_client.send_message("/status", "unknown_tag")
+                return
+
+            candidate_paths = [p for p, _ in pool]
+            print(f"Filtro '{tag}': {len(candidate_paths)} candidati")
+
+        # -------------------------------------------------
+        if mode == "essentia":
+
+            midicents = [float(x) for x in rest]
+
+            results = search_notes_essentia(
+                midicents,
+                candidate_paths=candidate_paths
+            )
+
+            send_results_to_max(
+                render_essentia_results(results)
+            )
+
+        # -------------------------------------------------
+        elif mode == "panns":
+
+            query_path = max_path_to_posix(rest[0])
+            emb = panns_query_embedding(query_path)
+
+            candidates = (
+                None
+                if candidate_paths is None
+                else [PANNS.path_to_ix[p] for p in candidate_paths]
+            )
+
+            hits = PANNS.similar(
+                emb,
+                TOP_N,
+                exclude_path=query_path,
+                candidates=candidates
+            )
+
+            results = [
+                {"path": p, "confidence": c}
+                for p, c in hits
+            ]
+
+            print_results(results)
+            save_panns_preview(results)
+            send_results_to_max(results)
+
+        # -------------------------------------------------
+        elif mode == "tag":
+
+            label = " ".join(str(x) for x in rest)
+            hits = PANNS.by_label(label, top_n=TOP_N)
+
+            if hits is None:
+                print("Etichetta sconosciuta:", label)
+                max_client.send_message("/status", "unknown_tag")
+                return
+
+            results = [
+                {"path": p, "confidence": c}
+                for p, c in hits
+            ]
+
+            print_results(results)
+            save_panns_preview(results)
+            send_results_to_max(results)
+
+        # -------------------------------------------------
+        elif mode == "hybrid":
+
+            query_path = max_path_to_posix(rest[0])
+            midicents = [float(x) for x in rest[1:]]
+
+            pool = search_notes_essentia(
+                midicents,
+                candidate_paths=candidate_paths,
+                top_n=HYBRID_POOL
+            )
+
+            emb = panns_query_embedding(query_path)
+
+            sims = PANNS.similarity_to(
+                emb,
+                [r["path"] for r in pool]
+            )
+
+            for r, sim in zip(pool, sims):
+                r["confidence"] = (
+                    (1.0 - HYBRID_PANNS_WEIGHT) * r["confidence"]
+                    + HYBRID_PANNS_WEIGHT * sim
+                )
+
+            pool = [r for r in pool if r["path"] != query_path]
+            pool.sort(key=lambda r: r["confidence"], reverse=True)
+
+            send_results_to_max(
+                render_essentia_results(pool[:TOP_N])
+            )
+
+        # -------------------------------------------------
+        else:
+            print("Modalità sconosciuta:", mode)
+            max_client.send_message("/status", "unknown_mode")
+            return
+
+    except Exception:
+        import traceback
+        traceback.print_exc()
+        max_client.send_message("/status", "error")
+
+    finally:
+        # Max aspetta sempre "ready" alla fine, anche dopo un errore
+        max_client.send_message("/status", "ready")
+        print()
+        print("Search done.")
+
+
+# ============================================================
 # OSC SERVER
 # ============================================================
 
@@ -2422,6 +2827,10 @@ dispatcher.map(
 dispatcher.map(
     "/set_transform",
     handle_set_transform
+)
+dispatcher.map(
+    "/search",
+    handle_search
 )
 
 
@@ -2478,6 +2887,10 @@ print(
 
 print(
     "  /set_transform"
+)
+
+print(
+    "  /search essentia|panns|tag|hybrid ...  [tag <etichetta>]"
 )
 
 

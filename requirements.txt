@@ -7,5 +7,7 @@ essentia
 python-osc
 mido
 librosa
+torch
+panns_inference
 # esterno (non pip): rubberband CLI, per /set_transform pitch_shift
 #   macOS: brew install rubberband
